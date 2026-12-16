@@ -253,14 +253,24 @@ fn log_decision<C>(decision: &Decision<C>) {
     let final_order = trace
         .candidates
         .iter()
-        .map(|candidate| candidate.connector.to_string())
-        .collect::<Vec<_>>();
+        .map(|candidate| candidate.connector.as_str())
+        .collect::<Vec<_>>()
+        .join(" > ");
+    let chosen_connector = trace
+        .chosen_connector
+        .as_ref()
+        .map_or("none", |connector| connector.as_str());
+    // The snake_case name used in the trace and in SPEC.md (for example `reranked`).
+    let outcome = serde_json::to_value(trace.outcome)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{:?}", trace.outcome));
     let trace_json = serde_json::to_string(trace)
         .unwrap_or_else(|error| format!("<trace not serializable: {error}>"));
     logger::info!(
-        outcome = ?trace.outcome,
-        chosen_connector = ?trace.chosen_connector,
-        final_order = ?final_order,
+        outcome = %outcome,
+        chosen_connector = %chosen_connector,
+        final_order = %final_order,
         trace = %trace_json,
         "cost_aware_routing: decision"
     );

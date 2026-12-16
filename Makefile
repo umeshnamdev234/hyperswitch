@@ -121,3 +121,22 @@ precommit : fmt clippy test
 
 hack:
 	cargo hack check --workspace --each-feature --all-targets --exclude-features 'v2 payment_v2'
+
+# Cost-aware routing (SPEC.md).
+#
+# Usage :
+#	make demo             # start the docker compose stack, then run scripts/cost_aware_demo.sh
+#	make demo-down        # stop the stack
+#	make test-cost-aware  # unit tests for the cost_aware_routing crate
+
+.PHONY : demo demo-down test-cost-aware
+
+demo:
+	docker compose up -d
+	./scripts/cost_aware_demo.sh
+
+demo-down:
+	docker compose down
+
+test-cost-aware:
+	cargo test -p cost_aware_routing

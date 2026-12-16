@@ -649,6 +649,40 @@ default_return_url = "https://app.hyperswitch.io/"
 slack_invite_url = "https://join.slack.com/t/hyperswitch-io/shared_invite/zt-2awm23agh-p_G5xNpziv6yAiedTkkqLg"
 discord_invite_url = "https://discord.gg/wJZ7DVW8mm"
 
+# Cost-aware routing (SPEC.md section 4). Demo values: min_samples is 5 so the floor shows up after
+# a few declined payments. Fee numbers are illustrative, not real PSP pricing.
+[cost_aware_routing]
+enabled = true
+min_success_rate = 0.80      # floor, 0.0-1.0
+min_samples = 5              # attempts needed before the floor applies (default 20)
+window_secs = 900            # success-rate window (15 min)
+bucket_secs = 60             # window is made of 1-minute buckets
+stats_read_timeout_ms = 50   # max wait for the stats read, then cost-only
+
+# cost = fixed_minor + ceil(amount_minor * bps / 10_000); most specific rule wins
+[[cost_aware_routing.fees]]
+connector = "stripe_test"
+fixed_minor = 30
+bps = 290
+
+[[cost_aware_routing.fees]]
+connector = "adyen_test"
+fixed_minor = 10
+bps = 250
+
+[[cost_aware_routing.fees]]
+connector = "adyen_test"
+currency = "INR"
+card_network = "RuPay"
+fixed_minor = 0
+bps = 100
+
+[[cost_aware_routing.fees]]
+connector = "checkout_test"
+bin_prefix = "411111"
+fixed_minor = 0
+bps = 150
+
 [payouts]
 payout_eligibility = true
 
