@@ -354,6 +354,41 @@ async fn failed_success_increment_undercounts_and_never_leaves_success_above_tot
     );
 }
 
+/// SPEC 6.B.3 failure case: the marker is created, then the `total` increment fails. The marker
+/// stays, so a later flow for the same attempt is told "already counted" and the attempt is never
+/// counted. Accepted undercount; this test pins it so a change is a deliberate decision.
+#[tokio::test]
+async fn marker_set_but_total_increment_failed_loses_the_attempt_permanently() {
+    let mut backend = MemoryBackend {
+        fail_increment_suffix: Some(":total"),
+        ..Default::default()
+    };
+    let charged = attempt("pro_1", "stripe_test", "pay_1_1", AttemptStatus::Charged);
+
+    let first = record_attempt(&backend, &window(), charged, NOW).await;
+    assert!(first.is_err());
+    assert!(
+        backend.value(&seen_key("pro_1", "pay_1_1")).is_some(),
+        "marker left behind"
+    );
+    assert_eq!(backend.value(&total_key("pro_1", "stripe_test", NOW)), None);
+    assert_eq!(
+        backend.value(&success_key("pro_1", "stripe_test", NOW)),
+        None
+    );
+
+    // Redis is healthy again and a later flow (psync) records the same attempt.
+    backend.fail_increment_suffix = None;
+    let second = record_attempt(&backend, &window(), charged, NOW + 5)
+        .await
+        .unwrap();
+    assert_eq!(second, Recorded::AlreadyCounted);
+    assert_eq!(
+        counts(&read(&backend, &["stripe_test"]).await, "stripe_test"),
+        Some((0, 0))
+    );
+}
+
 // ---------- reading the window (SPEC 6.B.5) ----------
 
 #[tokio::test]

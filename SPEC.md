@@ -256,18 +256,41 @@ A failed attempt that triggers a GSM retry is saved in `retry.rs` and never pass
 `payment_response.rs`. Recording only in `payment_response.rs` would therefore miss exactly the
 failures the floor exists to catch, and a connector that fails often would look healthy.
 
-**B.3 Count each attempt once: a `SET NX` marker.**
+**B.3 Count each attempt once: a status transition check plus a `SET NX` marker.**
 `payment_response_update_tracker` runs for several flows of the same attempt (authorize, then psync
-or capture). Without protection, a `Charged` attempt would be counted again on every sync.
-Before incrementing, the recorder runs `set_key_if_not_exists_with_expiry` on
-`cost_routing:sr:seen:{profile_id}:{attempt_id}` (`attempt_id` is derived from `payment_id`, which
-is unique per merchant, not globally, so the profile is part of the key):
-- key created → first time this attempt reached a final status → increment the counters;
-- key already present → already counted → do nothing.
-The marker has the same TTL as the counters, so it never outlives the data it protects. Only a
-final status creates the marker, so an attempt seen first as pending is still counted later.
-If the marker write fails, the attempt is not counted (an undercount is safer than a double
-count; the floor only needs a trend).
+or capture). Without protection, an attempt would be counted again by every later flow. Two checks
+prevent that; each covers what the other cannot.
+
+1. **Transition check (at the call site, wired in step 4).** An attempt is recorded only when its
+   status changes from *not counted* to *counted* (B.1), using the status before and after the
+   update, which the caller already has. `Pending → Charged` (psync) is recorded;
+   `Authorized → Charged` (manual capture) is not, because `Authorized` was already counted. This
+   needs no stored state, so it holds however late the second flow comes. The marker alone does
+   not: its TTL ends after `window_secs + bucket_secs`, and a capture two hours after authorization
+   would find it gone and count the attempt a second time.
+2. **`SET NX` marker (in `record_attempt`).** Two flows can see the same transition at the same
+   time (for example two concurrent psyncs). Before incrementing, the recorder runs
+   `set_key_if_not_exists_with_expiry` on `cost_routing:sr:seen:{profile_id}:{attempt_id}`
+   (`attempt_id` is derived from `payment_id`, which is unique per merchant, not globally, so the
+   profile is part of the key):
+   - key created → this call counts the attempt → increment the counters;
+   - key already present → another flow counted it → do nothing.
+   The marker has the counters' TTL. That is enough for its job (concurrent flows arrive within
+   seconds); late flows are handled by the transition check. Only a counted status creates the
+   marker, so an attempt seen first as pending is still counted later.
+
+**Failure cases (all undercount, never double count):**
+- Marker write fails → the attempt is not counted.
+- Marker created, then the `total` increment fails → the attempt is **lost permanently**: the
+  marker stays, so every later flow for this attempt gets "already counted", and by the time the
+  marker expires the attempt's bucket has left the window. Deleting the marker on failure is not
+  safer: if the `INCR` ran on the server but its reply was lost (timeout), a later flow would count
+  the attempt again. One lost data point while Redis is failing is acceptable; the floor needs a
+  trend over at least `min_samples` attempts.
+- Production upgrade (not in scope): marker and increments in one Lua script
+  (`evaluate_redis_script`), all or nothing. It needs the tenant prefix added by hand (that helper
+  does not add it, unlike the other commands) and `{profile_id}` hash tags in all keys so they share
+  one cluster slot. Recorded in `DECISIONS.md`.
 
 **B.4 Writing the counters: `increment_key_with_expiry`.**
 One counter pair per bucket (`bucket_secs`, default 60 s):
@@ -322,7 +345,9 @@ are kept as last-resort retries, never removed.
 |---|---|---|
 | Redis down / slow when reading stats (timeout `stats_read_timeout_ms`) | `stats_unavailable` → cost-only ranking | No |
 | Redis down when writing stats or trace | Log a warning, count a metric; that attempt is not counted | No |
-| Same attempt finalized by several flows (authorize, psync, capture) | `SET NX` marker on `profile_id` + `attempt_id`: counted once | No |
+| Same attempt finalized by several flows (authorize, psync, capture) | Recorded only on a not-counted → counted status change; `SET NX` marker on `profile_id` + `attempt_id` for concurrent flows: counted once | No |
+| Manual capture long after authorization (marker expired) | `Authorized → Charged` is not a not-counted → counted change: not recorded again | No |
+| Marker created, then the `total` increment fails | Attempt lost permanently (marker blocks later flows). Accepted undercount, see 6.B.3 | No |
 | Attempt failed and was retried on another connector | Recorded in `retry.rs`, so the failure is counted | No |
 | Counter write succeeds but expiry would fail | Not possible: `increment_key_with_expiry` sets value and TTL in one transaction | No |
 | Invalid counts read back (`success > total`) | Connector left out of the snapshot (treated as no data) | No |
