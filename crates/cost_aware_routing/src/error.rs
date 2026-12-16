@@ -22,4 +22,11 @@ pub enum ValidationError {
     InvalidMinSamples,
     #[error("success count {success} exceeds total count {total}")]
     InvalidStats { success: u64, total: u64 },
+    #[error(
+        "window_secs {window_secs} / bucket_secs {bucket_secs}: need bucket_secs >= 1, \
+         window_secs a multiple of bucket_secs, and 1 to 60 buckets"
+    )]
+    InvalidWindow { window_secs: u64, bucket_secs: u64 },
+    #[error("success-rate counts overflow u64 when summed")]
+    CountOverflow,
 }

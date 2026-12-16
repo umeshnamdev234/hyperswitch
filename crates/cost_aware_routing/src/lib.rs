@@ -15,6 +15,7 @@ mod rank;
 mod stats;
 mod trace;
 mod types;
+mod window;
 
 pub use error::ValidationError;
 pub use fees::{FeeRuleConfig, FeeTable, Quote};
@@ -25,3 +26,4 @@ pub use trace::{
     CandidateStatus, CandidateTrace, DecisionTrace, Outcome, PolicyTrace, SrStatus, TRACE_VERSION,
 };
 pub use types::{BinPrefix, CardBin, CardNetwork, ConnectorName, CurrencyCode};
+pub use window::{sum_buckets, Window, MAX_BUCKETS};

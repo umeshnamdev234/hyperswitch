@@ -135,7 +135,8 @@ bps = 150
 The numbers are illustrative demo values, not real PSP pricing.
 
 **Validated at startup** (fail fast with a clear message, like `payment_callback`):
-`0 ≤ min_success_rate ≤ 1`, `min_samples ≥ 1`, `bucket_secs` divides `window_secs`,
+`0 ≤ min_success_rate ≤ 1`, `min_samples ≥ 1`, `bucket_secs ≥ 1`, `bucket_secs` divides
+`window_secs`, at most 60 buckets (and at least 1: `window_secs ≥ bucket_secs`),
 `bps ≤ 10_000`, `bin_prefix` is 1–8 digits, connector names parse as `RoutableConnectors`,
 no two rules with exactly the same match fields for one connector.
 
