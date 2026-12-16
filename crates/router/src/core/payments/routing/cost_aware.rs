@@ -8,17 +8,20 @@
 
 pub mod stats;
 
+use std::time::Duration;
+
 use api_models::routing::RoutableConnectorChoice;
 use common_enums::{CardNetwork, Currency, PaymentMethod};
-use common_utils::types::MinorUnit;
+use common_utils::{id_type, types::MinorUnit};
 use cost_aware_routing::{
     Candidate, CardBin, ConnectorName, CurrencyCode, Decision, FeeTable, Policy, SkipReason,
-    StatsSnapshot, TxnInput,
+    StatsSnapshot, TxnInput, Window,
 };
 use euclid::backend::inputs as dsl_inputs;
 use router_env::logger;
 
-use crate::configs::settings::CostAwareRoutingConfig;
+use self::stats::{CounterBackend, RedisBackend};
+use crate::{configs::settings::CostAwareRoutingConfig, routes::SessionState};
 
 /// The transaction fields ranking needs, copied from the routing `BackendInput`.
 #[derive(Debug, Clone)]
@@ -43,16 +46,106 @@ impl RankingInputs {
     }
 }
 
+/// Success-rate stats for ranking `connectors`, read from Redis.
+///
+/// Disabled: returns `Unavailable` without getting a Redis connection. A connection error is
+/// logged and gives `Unavailable` (cost-only ranking).
+pub async fn stats_for_routing(
+    state: &SessionState,
+    profile_id: &id_type::ProfileId,
+    connectors: &[RoutableConnectorChoice],
+    inputs: &RankingInputs,
+    is_explicit_connector: bool,
+) -> StatsSnapshot {
+    let config = &state.conf.cost_aware_routing;
+    if !config.enabled {
+        return StatsSnapshot::Unavailable;
+    }
+    let Some(now) = stats::now_unix_secs() else {
+        return StatsSnapshot::Unavailable;
+    };
+    let backend = match state.store.get_redis_conn() {
+        Ok(connection) => RedisBackend(connection),
+        Err(error) => {
+            logger::warn!(error = ?error, "cost_aware_routing: no Redis connection for stats");
+            return StatsSnapshot::Unavailable;
+        }
+    };
+    load_stats(
+        config,
+        &backend,
+        profile_id.get_string_repr(),
+        connectors,
+        inputs,
+        is_explicit_connector,
+        now,
+    )
+    .await
+}
+
+/// Reads the success-rate window for `connectors` (SPEC 6.B.5).
+///
+/// Returns `Unavailable` without calling the backend when ranking will not use the stats:
+/// disabled, straight-through routing, a non-card payment, or fewer than two connectors.
+pub async fn load_stats<B: CounterBackend>(
+    config: &CostAwareRoutingConfig,
+    backend: &B,
+    profile_id: &str,
+    connectors: &[RoutableConnectorChoice],
+    inputs: &RankingInputs,
+    is_explicit_connector: bool,
+    now_unix_secs: u64,
+) -> StatsSnapshot {
+    let is_card = inputs.payment_method == Some(PaymentMethod::Card);
+    if !config.enabled || is_explicit_connector || !is_card || connectors.len() < 2 {
+        return StatsSnapshot::Unavailable;
+    }
+    let window = match Window::new(config.window_secs, config.bucket_secs) {
+        Ok(window) => window,
+        Err(error) => {
+            logger::error!(error = %error, "cost_aware_routing: invalid window config");
+            return StatsSnapshot::Unavailable;
+        }
+    };
+    let names = match connector_names(connectors) {
+        Ok(names) => names,
+        Err(error) => {
+            logger::error!(error = %error, "cost_aware_routing: invalid connector name");
+            return StatsSnapshot::Unavailable;
+        }
+    };
+    stats::read_snapshot(
+        backend,
+        &window,
+        profile_id,
+        &names,
+        now_unix_secs,
+        Duration::from_millis(config.stats_read_timeout_ms),
+    )
+    .await
+}
+
+fn connector_names(
+    connectors: &[RoutableConnectorChoice],
+) -> Result<Vec<ConnectorName>, cost_aware_routing::ValidationError> {
+    connectors
+        .iter()
+        .map(|choice| ConnectorName::new(&choice.connector.to_string()))
+        .collect()
+}
+
 /// Returns `connectors` in cost-aware order.
 ///
 /// - Disabled: returns `connectors` unchanged, without ranking or logging.
 /// - `is_explicit_connector` (straight-through routing) or a non-card payment: keeps the order.
 /// - Any error while preparing the inputs: logs it and keeps the order.
+/// - `stats`: from [`stats_for_routing`]; `Unavailable` gives cost-only ranking.
 pub fn rerank(
     config: &CostAwareRoutingConfig,
     connectors: Vec<RoutableConnectorChoice>,
     inputs: &RankingInputs,
     is_explicit_connector: bool,
+    stats: &StatsSnapshot,
 ) -> Vec<RoutableConnectorChoice> {
     if !config.enabled {
         return connectors;
@@ -86,14 +179,9 @@ pub fn rerank(
         (false, None) => {
             Decision::passthrough(candidates, None, &prepared.policy, SkipReason::MissingInput)
         }
-        (false, Some(txn)) => cost_aware_routing::rank(
-            candidates,
-            &txn,
-            &prepared.fees,
-            // Success-rate stats are not collected yet, so the floor cannot apply here.
-            &StatsSnapshot::Unavailable,
-            &prepared.policy,
-        ),
+        (false, Some(txn)) => {
+            cost_aware_routing::rank(candidates, &txn, &prepared.fees, stats, &prepared.policy)
+        }
     };
 
     log_decision(&decision);
@@ -119,11 +207,7 @@ fn prepare(
         .map_err(|error| format!("policy: {error}"))?;
     let fees = FeeTable::from_config(config.fees.clone())
         .map_err(|error| format!("fee table: {error}"))?;
-    let names = connectors
-        .iter()
-        .map(|choice| ConnectorName::new(&choice.connector.to_string()))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("connector name: {error}"))?;
+    let names = connector_names(connectors).map_err(|error| format!("connector name: {error}"))?;
     let txn = match inputs.payment_method {
         Some(PaymentMethod::Card) => Some(txn_input(inputs)?),
         _ => None,

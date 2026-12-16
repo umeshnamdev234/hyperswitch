@@ -9,14 +9,22 @@ use std::{
     time::Duration,
 };
 
-use common_enums::AttemptStatus;
-use cost_aware_routing::{ConnectorName, StatsSnapshot, SuccessStats, Window};
+use api_models::routing::{RoutableChoiceKind, RoutableConnectorChoice};
+use common_enums::{AttemptStatus, CardNetwork, Currency, PaymentMethod};
+use common_utils::types::MinorUnit;
+use cost_aware_routing::{ConnectorName, FeeRuleConfig, StatsSnapshot, SuccessStats, Window};
+use euclid::enums::RoutableConnectors;
 
 use crate::{
     configs::settings::CostAwareRoutingConfig,
-    core::payments::routing::cost_aware::stats::{
-        attempt_outcome, read_snapshot, record_attempt, seen_key, success_key, total_key,
-        AttemptOutcome, AttemptRecord, CounterBackend, Recorded, StatsError,
+    core::payments::routing::cost_aware::{
+        load_stats, rerank,
+        stats::{
+            attempt_outcome, read_snapshot, record_attempt, record_transition, seen_key,
+            should_record, success_key, total_key, AttemptOutcome, AttemptRecord, CounterBackend,
+            Recorded, StatsError,
+        },
+        RankingInputs,
     },
 };
 
@@ -526,4 +534,332 @@ fn zero_or_too_long_read_timeout_is_rejected() {
         };
         assert!(config.validate().is_err(), "timeout {timeout}");
     }
+}
+
+// ---------- step 4: status transitions (SPEC 6.B.3, check 1) ----------
+
+#[test]
+fn only_a_not_counted_to_counted_change_is_recorded() {
+    use AttemptStatus as S;
+    let table = [
+        (S::Pending, S::Charged, true),               // psync finds the result
+        (S::Started, S::Failure, true),               // authorize fails
+        (S::Authorizing, S::Authorized, true),        // authorize succeeds (manual capture)
+        (S::AuthenticationPending, S::Charged, true), // after 3DS
+        (S::Authorized, S::Charged, false),           // manual capture: already counted
+        (S::Charged, S::Charged, false),              // psync of a finished payment
+        (S::Pending, S::Pending, false),              // still not final
+        (S::Charged, S::Failure, false),              // already counted
+        (S::Started, S::CaptureFailed, false),        // not a counted status
+    ];
+    for (previous, current, expected) in table {
+        assert_eq!(
+            should_record(previous, current),
+            expected,
+            "{previous:?} -> {current:?}"
+        );
+    }
+}
+
+fn enabled_config() -> CostAwareRoutingConfig {
+    let rule = |connector: &str, fixed_minor, bps| FeeRuleConfig {
+        connector: connector.to_string(),
+        currency: None,
+        card_network: None,
+        bin_prefix: None,
+        fixed_minor,
+        bps,
+    };
+    CostAwareRoutingConfig {
+        enabled: true,
+        // stripe_test 30 + 2.90% = 320, adyen_test 10 + 2.50% = 260 on 100.00; checkout_test unpriced.
+        fees: vec![rule("stripe_test", 30, 290), rule("adyen_test", 10, 250)],
+        ..Default::default()
+    }
+}
+
+async fn transition(
+    config: &CostAwareRoutingConfig,
+    backend: &MemoryBackend,
+    previous: AttemptStatus,
+    current: AttemptStatus,
+    attempt_id: &str,
+) -> Recorded {
+    record_transition(
+        config,
+        backend,
+        previous,
+        attempt("pro_1", "stripe_test", attempt_id, current),
+        NOW,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn manual_capture_is_not_counted_again_even_after_the_marker_expired() {
+    let config = enabled_config();
+    let backend = MemoryBackend::default();
+    let authorized = transition(
+        &config,
+        &backend,
+        AttemptStatus::Authorizing,
+        AttemptStatus::Authorized,
+        "pay_1_1",
+    )
+    .await;
+    assert_eq!(authorized, Recorded::Counted(AttemptOutcome::Success));
+
+    // Two hours later the marker has expired.
+    backend.state().values.remove(&seen_key("pro_1", "pay_1_1"));
+    let captured = transition(
+        &config,
+        &backend,
+        AttemptStatus::Authorized,
+        AttemptStatus::Charged,
+        "pay_1_1",
+    )
+    .await;
+
+    assert_eq!(captured, Recorded::NotCounted);
+    assert_eq!(
+        counts(&read(&backend, &["stripe_test"]).await, "stripe_test"),
+        Some((1, 1))
+    );
+}
+
+#[tokio::test]
+async fn pending_then_psync_charged_is_counted_once() {
+    let config = enabled_config();
+    let backend = MemoryBackend::default();
+    let pending = transition(
+        &config,
+        &backend,
+        AttemptStatus::Started,
+        AttemptStatus::Pending,
+        "pay_1_1",
+    )
+    .await;
+    let charged = transition(
+        &config,
+        &backend,
+        AttemptStatus::Pending,
+        AttemptStatus::Charged,
+        "pay_1_1",
+    )
+    .await;
+    let synced_again = transition(
+        &config,
+        &backend,
+        AttemptStatus::Charged,
+        AttemptStatus::Charged,
+        "pay_1_1",
+    )
+    .await;
+
+    assert_eq!(pending, Recorded::NotCounted);
+    assert_eq!(charged, Recorded::Counted(AttemptOutcome::Success));
+    assert_eq!(synced_again, Recorded::NotCounted);
+    assert_eq!(
+        counts(&read(&backend, &["stripe_test"]).await, "stripe_test"),
+        Some((1, 1))
+    );
+}
+
+#[tokio::test]
+async fn disabled_records_nothing() {
+    let config = CostAwareRoutingConfig {
+        enabled: false,
+        ..enabled_config()
+    };
+    let backend = MemoryBackend::default();
+    let recorded = transition(
+        &config,
+        &backend,
+        AttemptStatus::Started,
+        AttemptStatus::Charged,
+        "pay_1_1",
+    )
+    .await;
+    assert_eq!(recorded, Recorded::NotCounted);
+    assert!(backend.state().values.is_empty());
+}
+
+// ---------- step 4: stats feed the ranking ----------
+
+fn choice(connector: RoutableConnectors) -> RoutableConnectorChoice {
+    RoutableConnectorChoice {
+        choice_kind: RoutableChoiceKind::FullStruct,
+        connector,
+        merchant_connector_id: None,
+    }
+}
+
+/// stripe_test, adyen_test, checkout_test, as routing would produce them.
+fn eligible() -> Vec<RoutableConnectorChoice> {
+    vec![
+        choice(RoutableConnectors::DummyConnector4),
+        choice(RoutableConnectors::DummyConnector5),
+        choice(RoutableConnectors::DummyConnector6),
+    ]
+}
+
+fn card_payment() -> RankingInputs {
+    RankingInputs {
+        amount: MinorUnit::new(10_000),
+        currency: Currency::USD,
+        payment_method: Some(PaymentMethod::Card),
+        card_bin: Some("424242".to_string()),
+        card_network: Some(CardNetwork::Visa),
+    }
+}
+
+fn order(list: &[RoutableConnectorChoice]) -> Vec<String> {
+    list.iter()
+        .map(|choice| choice.connector.to_string())
+        .collect()
+}
+
+async fn record_many(backend: &MemoryBackend, connector: &str, success: usize, failure: usize) {
+    for i in 0..success + failure {
+        let status = if i < success {
+            AttemptStatus::Charged
+        } else {
+            AttemptStatus::Failure
+        };
+        record(backend, connector, &format!("{connector}_{i}"), status).await;
+    }
+}
+
+async fn ranked(
+    config: &CostAwareRoutingConfig,
+    backend: &MemoryBackend,
+    inputs: &RankingInputs,
+    is_explicit: bool,
+) -> Vec<String> {
+    let stats = load_stats(
+        config,
+        backend,
+        "pro_1",
+        &eligible(),
+        inputs,
+        is_explicit,
+        NOW,
+    )
+    .await;
+    order(&rerank(config, eligible(), inputs, is_explicit, &stats))
+}
+
+#[tokio::test]
+async fn cheapest_connector_below_the_floor_moves_to_the_end() {
+    let config = enabled_config();
+    let backend = MemoryBackend::default();
+    record_many(&backend, "adyen_test", 3, 17).await; // 15%, below the 80% floor
+    record_many(&backend, "stripe_test", 20, 0).await;
+
+    assert_eq!(
+        ranked(&config, &backend, &card_payment(), false).await,
+        vec!["stripe_test", "checkout_test", "adyen_test"]
+    );
+}
+
+#[tokio::test]
+async fn too_few_samples_keep_the_cost_order() {
+    let config = enabled_config();
+    let backend = MemoryBackend::default();
+    record_many(&backend, "adyen_test", 0, 19).await; // 19 < min_samples 20
+
+    assert_eq!(
+        ranked(&config, &backend, &card_payment(), false).await,
+        vec!["adyen_test", "stripe_test", "checkout_test"]
+    );
+}
+
+#[tokio::test]
+async fn stats_read_failure_gives_cost_only_order() {
+    let config = enabled_config();
+    let backend = MemoryBackend {
+        fail_get_many: true,
+        ..Default::default()
+    };
+    record_many(&backend, "adyen_test", 3, 17).await;
+
+    assert_eq!(
+        ranked(&config, &backend, &card_payment(), false).await,
+        vec!["adyen_test", "stripe_test", "checkout_test"]
+    );
+}
+
+#[tokio::test]
+async fn stats_are_not_read_when_ranking_will_not_use_them() {
+    let backend = MemoryBackend::default();
+    let disabled = CostAwareRoutingConfig {
+        enabled: false,
+        ..enabled_config()
+    };
+    let wallet = RankingInputs {
+        payment_method: Some(PaymentMethod::Wallet),
+        ..card_payment()
+    };
+    let single = vec![choice(RoutableConnectors::DummyConnector4)];
+
+    let skipped = [
+        load_stats(
+            &disabled,
+            &backend,
+            "pro_1",
+            &eligible(),
+            &card_payment(),
+            false,
+            NOW,
+        )
+        .await,
+        load_stats(
+            &enabled_config(),
+            &backend,
+            "pro_1",
+            &eligible(),
+            &card_payment(),
+            true,
+            NOW,
+        )
+        .await,
+        load_stats(
+            &enabled_config(),
+            &backend,
+            "pro_1",
+            &eligible(),
+            &wallet,
+            false,
+            NOW,
+        )
+        .await,
+        load_stats(
+            &enabled_config(),
+            &backend,
+            "pro_1",
+            &single,
+            &card_payment(),
+            false,
+            NOW,
+        )
+        .await,
+    ];
+
+    assert!(skipped
+        .iter()
+        .all(|snapshot| matches!(snapshot, StatsSnapshot::Unavailable)));
+    assert_eq!(backend.state().get_many_calls, 0);
+}
+
+#[tokio::test]
+async fn floor_never_removes_a_connector() {
+    let config = enabled_config();
+    let backend = MemoryBackend::default();
+    for connector in ["stripe_test", "adyen_test", "checkout_test"] {
+        record_many(&backend, connector, 0, 20).await; // all below the floor
+    }
+    let mut output = ranked(&config, &backend, &card_payment(), false).await;
+    output.sort();
+    assert_eq!(output, vec!["adyen_test", "checkout_test", "stripe_test"]);
 }

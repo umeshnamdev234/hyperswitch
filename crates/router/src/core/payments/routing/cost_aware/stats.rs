@@ -12,8 +12,12 @@ use std::{collections::HashMap, time::Duration};
 
 use common_enums::AttemptStatus;
 use cost_aware_routing::{sum_buckets, ConnectorName, StatsSnapshot, Window};
+use hyperswitch_domain_models::payments::payment_attempt::PaymentAttempt;
 use redis_interface::{RedisConnectionWithContext, RedisKey, SetnxReply};
 use router_env::logger;
+use tracing_futures::Instrument;
+
+use crate::{configs::settings::CostAwareRoutingConfig, routes::SessionState};
 
 /// How a final attempt counts towards its connector's success rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +74,8 @@ pub enum StatsError {
     Backend(String),
     #[error("ttl {0} s does not fit in i64")]
     TtlTooLarge(u64),
+    #[error("invalid config: {0}")]
+    Config(String),
 }
 
 /// The three storage operations the counters need (SPEC 3).
@@ -143,7 +149,8 @@ pub enum Recorded {
     Counted(AttemptOutcome),
     /// The marker already existed: another flow counted this attempt before.
     AlreadyCounted,
-    /// The status does not count (yet); no marker was written.
+    /// Nothing to count: disabled, not a not-counted → counted change, or the status does not
+    /// count (yet). No marker was written.
     NotCounted,
 }
 
@@ -193,6 +200,90 @@ pub async fn record_attempt<B: CounterBackend>(
             .await?;
     }
     Ok(Recorded::Counted(outcome))
+}
+
+/// `true` if the attempt moved from a not-counted status to a counted one (SPEC 6.B.3, check 1).
+///
+/// `Pending → Charged` is recorded; `Authorized → Charged` (manual capture) is not, because the
+/// attempt was already counted when it became `Authorized`.
+pub fn should_record(previous: AttemptStatus, current: AttemptStatus) -> bool {
+    attempt_outcome(previous).is_none() && attempt_outcome(current).is_some()
+}
+
+/// Records `attempt` if cost-aware routing is enabled and its status change should be counted.
+pub async fn record_transition<B: CounterBackend>(
+    config: &CostAwareRoutingConfig,
+    backend: &B,
+    previous: AttemptStatus,
+    attempt: AttemptRecord<'_>,
+    now_unix_secs: u64,
+) -> Result<Recorded, StatsError> {
+    if !config.enabled || !should_record(previous, attempt.status) {
+        return Ok(Recorded::NotCounted);
+    }
+    let window = Window::new(config.window_secs, config.bucket_secs)
+        .map_err(|error| StatsError::Config(error.to_string()))?;
+    record_attempt(backend, &window, attempt, now_unix_secs).await
+}
+
+/// Current Unix time from the replay-safe clock. `None` before 1970, which cannot happen.
+pub fn now_unix_secs() -> Option<u64> {
+    u64::try_from(common_utils::date_time::now_unix_timestamp()).ok()
+}
+
+/// Records the attempt's status change in a background task (SPEC 6.B.6).
+///
+/// Returns at once. Does nothing when disabled, when the change is not counted, or when the attempt
+/// has no connector. A Redis error is logged and never reaches the payment.
+pub fn spawn_record_transition(
+    state: &SessionState,
+    previous: AttemptStatus,
+    attempt: &PaymentAttempt,
+) {
+    let config = &state.conf.cost_aware_routing;
+    if !config.enabled || !should_record(previous, attempt.status) {
+        return;
+    }
+    let Some(connector) = attempt.connector.clone() else {
+        return;
+    };
+    let Some(now) = now_unix_secs() else {
+        return;
+    };
+    let backend = match state.store.get_redis_conn() {
+        Ok(connection) => RedisBackend(connection),
+        Err(error) => {
+            logger::warn!(error = ?error, "cost_aware_routing: no Redis connection to record attempt");
+            return;
+        }
+    };
+    let config = config.clone();
+    let profile_id = attempt.profile_id.get_string_repr().to_owned();
+    let attempt_id = attempt.attempt_id.clone();
+    let status = attempt.status;
+    tokio::spawn(
+        async move {
+            let record = AttemptRecord {
+                profile_id: &profile_id,
+                connector: &connector,
+                attempt_id: &attempt_id,
+                status,
+            };
+            match record_transition(&config, &backend, previous, record, now).await {
+                Ok(recorded) => logger::debug!(
+                    recorded = ?recorded,
+                    connector = %connector,
+                    "cost_aware_routing: attempt recorded"
+                ),
+                Err(error) => logger::warn!(
+                    error = %error,
+                    connector = %connector,
+                    "cost_aware_routing: could not record attempt"
+                ),
+            }
+        }
+        .in_current_span(),
+    );
 }
 
 /// Reads the window for `connectors` in one `get_many` call (SPEC 6.B.5).

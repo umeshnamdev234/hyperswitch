@@ -12742,11 +12742,21 @@ where
     core_routing::log_connectors("eligibility", &final_connectors);
 
     // Re-orders only; returns the list unchanged when disabled or on any ranking error.
+    // The stats read is skipped when disabled; a Redis failure or timeout gives cost-only ranking.
+    let cost_aware_stats = routing::cost_aware::stats_for_routing(
+        &state,
+        business_profile.get_id(),
+        &final_connectors,
+        &cost_aware_inputs,
+        has_straight_through_routing,
+    )
+    .await;
     let final_connectors = routing::cost_aware::rerank(
         &state.conf.cost_aware_routing,
         final_connectors,
         &cost_aware_inputs,
         has_straight_through_routing,
+        &cost_aware_stats,
     );
 
     let connector_data = final_connectors

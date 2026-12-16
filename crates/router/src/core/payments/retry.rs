@@ -596,6 +596,16 @@ where
         )
     });
 
+    // For cost-aware routing stats: the failed attempt as it was before this update, and the
+    // status the update below saves (`Ok(_)` returns early and saves nothing).
+    let mut attempt_after_update = payment_data.get_payment_attempt().clone();
+    let previous_attempt_status = attempt_after_update.status;
+    attempt_after_update.status = if router_data.response.is_ok() {
+        router_data.status
+    } else {
+        storage_enums::AttemptStatus::Failure
+    };
+
     match router_data.response {
         Ok(types::PaymentsResponseData::TransactionResponse {
             resource_id,
@@ -779,6 +789,15 @@ where
             .to_not_found_response(errors::ApiErrorResponse::PaymentNotFound)?;
         }
     }
+
+    // Cost-aware routing success rate: this attempt failed and is being retried on another
+    // connector, so it never reaches `payment_response.rs`. Background task; never affects the
+    // payment or the retry.
+    payments::routing::cost_aware::stats::spawn_record_transition(
+        state,
+        previous_attempt_status,
+        &attempt_after_update,
+    );
 
     #[cfg(feature = "v1")]
     let payment_attempt = db

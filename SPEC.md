@@ -263,7 +263,9 @@ prevent that; each covers what the other cannot.
 
 1. **Transition check (at the call site, wired in step 4).** An attempt is recorded only when its
    status changes from *not counted* to *counted* (B.1), using the status before and after the
-   update, which the caller already has. `Pending → Charged` (psync) is recorded;
+   update, which the caller already has (in `payment_response.rs` the previous status is saved
+   before `payment_data.payment_attempt` is overwritten with the updated attempt; in `retry.rs` it
+   is read before the new attempt replaces the old one). `Pending → Charged` (psync) is recorded;
    `Authorized → Charged` (manual capture) is not, because `Authorized` was already counted. This
    needs no stored state, so it holds however late the second flow comes. The marker alone does
    not: its TTL ends after `window_secs + bucket_secs`, and a capture two hours after authorization
@@ -318,8 +320,8 @@ Missing keys (no traffic or expired) count as 0. Per connector the buckets are s
   cost-only ranking. The payment continues.
 - A connector whose sums are invalid (`success > total`, for example after manual edits) is left
   out of the snapshot, which the ranker treats as "no data" (floor not applied to it).
-- When cost-aware routing is disabled, or ranking is skipped (explicit connector, non-card), no
-  Redis read happens at all.
+- When cost-aware routing is disabled, or ranking is skipped (explicit connector, non-card, fewer
+  than two connectors), no Redis read happens at all.
 
 **B.6 Fire-and-forget.** Recording runs in a spawned task (`tokio::spawn`, like the existing Decision
 Engine score update), so it adds no latency to the payment. A Redis error is logged and never

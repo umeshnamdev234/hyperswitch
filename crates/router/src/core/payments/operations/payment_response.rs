@@ -3304,6 +3304,9 @@ async fn payment_response_update_tracker<F: Clone, T: types::Capturable>(
 
     // Stage 1
 
+    // Saved before `payment_data.payment_attempt` is overwritten with the updated attempt below.
+    #[cfg(feature = "v1")]
+    let previous_attempt_status = payment_data.payment_attempt.status;
     let payment_attempt = payment_data.payment_attempt.clone();
 
     let m_db = state.clone().store;
@@ -3489,6 +3492,15 @@ async fn payment_response_update_tracker<F: Clone, T: types::Capturable>(
             );
         }
     }
+
+    // Cost-aware routing success rate: counted once, when the attempt first reaches a counted
+    // status. Runs in the background; never affects the payment.
+    #[cfg(feature = "v1")]
+    crate::core::payments::routing::cost_aware::stats::spawn_record_transition(
+        state,
+        previous_attempt_status,
+        &payment_attempt,
+    );
 
     // Record the successful connector so later payments can prefer it.
     #[cfg(feature = "v1")]

@@ -6,6 +6,7 @@
 use api_models::routing::{RoutableChoiceKind, RoutableConnectorChoice};
 use common_enums::{CardNetwork, Currency, PaymentMethod};
 use common_utils::{id_type, types::MinorUnit};
+use cost_aware_routing::StatsSnapshot;
 use euclid::enums::RoutableConnectors;
 
 use crate::{
@@ -128,7 +129,13 @@ fn order(list: &[RoutableConnectorChoice]) -> Vec<String> {
 #[test]
 fn disabled_returns_the_list_unchanged() {
     let input = eligible();
-    let output = rerank(&disabled(), input.clone(), &card_inputs(), false);
+    let output = rerank(
+        &disabled(),
+        input.clone(),
+        &card_inputs(),
+        false,
+        &StatsSnapshot::Unavailable,
+    );
     assert_eq!(summary(&output), summary(&input));
     assert!(output
         .iter()
@@ -139,7 +146,13 @@ fn disabled_returns_the_list_unchanged() {
 fn missing_config_section_means_disabled() {
     let config = load("");
     assert!(!config.enabled);
-    let output = rerank(&config, eligible(), &card_inputs(), false);
+    let output = rerank(
+        &config,
+        eligible(),
+        &card_inputs(),
+        false,
+        &StatsSnapshot::Unavailable,
+    );
     assert_eq!(summary(&output), summary(&eligible()));
 }
 
@@ -148,7 +161,13 @@ fn missing_config_section_means_disabled() {
 #[test]
 fn cheapest_priced_connector_goes_first_and_unpriced_last() {
     // stripe 30 + 2.90% = 320, adyen 10 + 2.50% = 260, checkout has no rule for BIN 424242.
-    let output = rerank(&enabled(), eligible(), &card_inputs(), false);
+    let output = rerank(
+        &enabled(),
+        eligible(),
+        &card_inputs(),
+        false,
+        &StatsSnapshot::Unavailable,
+    );
     assert_eq!(
         summary(&output),
         vec![
@@ -166,7 +185,13 @@ fn bin_rule_from_real_card_bin_wins() {
         card_bin: Some("411111".to_string()),
         ..card_inputs()
     };
-    let output = rerank(&enabled(), eligible(), &inputs, false);
+    let output = rerank(
+        &enabled(),
+        eligible(),
+        &inputs,
+        false,
+        &StatsSnapshot::Unavailable,
+    );
     assert_eq!(
         order(&output),
         vec!["checkout_test", "adyen_test", "stripe_test"]
@@ -181,7 +206,13 @@ fn hyperswitch_card_network_and_currency_match_fee_rules() {
         card_network: Some(CardNetwork::RuPay),
         ..card_inputs()
     };
-    let output = rerank(&enabled(), eligible(), &inputs, false);
+    let output = rerank(
+        &enabled(),
+        eligible(),
+        &inputs,
+        false,
+        &StatsSnapshot::Unavailable,
+    );
     assert_eq!(
         order(&output),
         vec!["adyen_test", "stripe_test", "checkout_test"]
@@ -192,7 +223,13 @@ fn hyperswitch_card_network_and_currency_match_fee_rules() {
 
 #[test]
 fn straight_through_routing_keeps_the_merchants_order() {
-    let output = rerank(&enabled(), eligible(), &card_inputs(), true);
+    let output = rerank(
+        &enabled(),
+        eligible(),
+        &card_inputs(),
+        true,
+        &StatsSnapshot::Unavailable,
+    );
     assert_eq!(summary(&output), summary(&eligible()));
 }
 
@@ -204,20 +241,39 @@ fn non_card_payment_keeps_the_order() {
         card_network: None,
         ..card_inputs()
     };
-    let output = rerank(&enabled(), eligible(), &inputs, false);
+    let output = rerank(
+        &enabled(),
+        eligible(),
+        &inputs,
+        false,
+        &StatsSnapshot::Unavailable,
+    );
     assert_eq!(summary(&output), summary(&eligible()));
 }
 
 #[test]
 fn single_connector_is_returned_as_is() {
     let input = vec![choice(RoutableConnectors::DummyConnector4, "mca_stripe")];
-    let output = rerank(&enabled(), input.clone(), &card_inputs(), false);
+    let output = rerank(
+        &enabled(),
+        input.clone(),
+        &card_inputs(),
+        false,
+        &StatsSnapshot::Unavailable,
+    );
     assert_eq!(summary(&output), summary(&input));
 }
 
 #[test]
 fn empty_list_stays_empty() {
-    assert!(rerank(&enabled(), Vec::new(), &card_inputs(), false).is_empty());
+    assert!(rerank(
+        &enabled(),
+        Vec::new(),
+        &card_inputs(),
+        false,
+        &StatsSnapshot::Unavailable
+    )
+    .is_empty());
 }
 
 // --- Failure modes: never fail the payment, keep the order --------------------------------------
@@ -228,7 +284,13 @@ fn malformed_card_bin_keeps_the_order() {
         card_bin: Some("41x1".to_string()),
         ..card_inputs()
     };
-    let output = rerank(&enabled(), eligible(), &inputs, false);
+    let output = rerank(
+        &enabled(),
+        eligible(),
+        &inputs,
+        false,
+        &StatsSnapshot::Unavailable,
+    );
     assert_eq!(summary(&output), summary(&eligible()));
 }
 
@@ -238,7 +300,13 @@ fn negative_amount_keeps_the_order() {
         amount: MinorUnit::new(-1),
         ..card_inputs()
     };
-    let output = rerank(&enabled(), eligible(), &inputs, false);
+    let output = rerank(
+        &enabled(),
+        eligible(),
+        &inputs,
+        false,
+        &StatsSnapshot::Unavailable,
+    );
     assert_eq!(summary(&output), summary(&eligible()));
 }
 
@@ -247,7 +315,13 @@ fn invalid_config_at_request_time_keeps_the_order() {
     // Startup validation should stop this; if it ever slips through, payments still route.
     let mut config = enabled();
     config.min_success_rate = 2.0;
-    let output = rerank(&config, eligible(), &card_inputs(), false);
+    let output = rerank(
+        &config,
+        eligible(),
+        &card_inputs(),
+        false,
+        &StatsSnapshot::Unavailable,
+    );
     assert_eq!(summary(&output), summary(&eligible()));
 }
 
@@ -266,7 +340,13 @@ fn output_is_always_a_permutation_of_the_input() {
                         card_network: network.clone(),
                         ..card_inputs()
                     };
-                    let mut output = summary(&rerank(&enabled(), eligible(), &inputs, explicit));
+                    let mut output = summary(&rerank(
+                        &enabled(),
+                        eligible(),
+                        &inputs,
+                        explicit,
+                        &StatsSnapshot::Unavailable,
+                    ));
                     let mut input = summary(&eligible());
                     output.sort();
                     input.sort();
