@@ -501,6 +501,15 @@ impl super::settings::CostAwareRoutingConfig {
                 "cost_aware_routing.fees: {error}"
             ))
         })?;
+        cost_aware_routing::Window::new(self.window_secs, self.bucket_secs).map_err(|error| {
+            ApplicationError::InvalidConfigurationValueError(format!("cost_aware_routing: {error}"))
+        })?;
+        if !(1..=1000).contains(&self.stats_read_timeout_ms) {
+            return Err(ApplicationError::InvalidConfigurationValueError(format!(
+                "cost_aware_routing: stats_read_timeout_ms {} must be between 1 and 1000",
+                self.stats_read_timeout_ms
+            )));
+        }
         Ok(())
     }
 }

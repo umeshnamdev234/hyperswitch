@@ -428,6 +428,12 @@ pub struct CostAwareRoutingConfig {
     pub min_success_rate: f64,
     /// Attempts needed before the floor applies to a connector.
     pub min_samples: u64,
+    /// Length of the success-rate window, in seconds.
+    pub window_secs: u64,
+    /// Size of one counter bucket, in seconds. Must divide `window_secs`.
+    pub bucket_secs: u64,
+    /// Maximum wait for the stats read; after it, ranking is cost-only.
+    pub stats_read_timeout_ms: u64,
     pub fees: Vec<cost_aware_routing::FeeRuleConfig>,
 }
 
@@ -437,6 +443,9 @@ impl Default for CostAwareRoutingConfig {
             enabled: false,
             min_success_rate: 0.80,
             min_samples: 20,
+            window_secs: 900,
+            bucket_secs: 60,
+            stats_read_timeout_ms: 50,
             fees: Vec::new(),
         }
     }

@@ -6,6 +6,8 @@
 //!
 //! Ranking never fails a payment. If anything goes wrong, the original order is returned.
 
+pub mod stats;
+
 use api_models::routing::RoutableConnectorChoice;
 use common_enums::{CardNetwork, Currency, PaymentMethod};
 use common_utils::types::MinorUnit;
