@@ -103,6 +103,7 @@ min_success_rate = 0.80      # floor, 0.0–1.0
 min_samples = 20             # attempts needed before the floor applies
 window_secs = 900            # success-rate window (15 min)
 bucket_secs = 60             # window is made of 1-minute buckets
+stats_read_timeout_ms = 50   # default 50; max wait for the stats read, then cost-only (6.B.5)
 trace_ttl_secs = 86400       # how long a routing trace is kept in Redis
 
 # Fee rules: cost = fixed_minor + ceil(amount_minor * bps / 10_000)
@@ -196,25 +197,86 @@ no two rules with exactly the same match fields for one connector.
 1. `decide_connector` produces `final_connectors` (existing code).
 2. Glue builds `txn` from data already in scope (`PaymentsDslInput`, `BackendInput`:
    `card_bin`, `currency`, `amount`, `card_network`).
-3. Glue reads stats for the candidates: one Redis read per candidate covering the window buckets
-   (pipelined). **Time-boxed** (for example 50 ms). A timeout is treated as Unavailable.
+3. Glue reads stats for the candidates: all window buckets of all candidates in **one**
+   `get_multiple_keys` call, time-boxed (see B.5). A timeout or error is treated as Unavailable.
 4. `rank(...)` → `Decision`.
 5. `final_connectors` is replaced with `Decision.ordered`.
 6. Trace written to Redis (fire-and-forget: a failure is logged and never fails the payment).
 7. One structured log line `cost_aware_routing.decision` + metrics.
 
 ### B. Success-rate feedback (on attempt completion)
-In `payment_response.rs`, where the attempt status is final (next to the existing Decision Engine
-score update, `:3465`):
-- `Charged` / `Authorized` → success; `Failure` / `AuthorizationFailed` → failure.
-  Other statuses are ignored.
-- `HINCRBY` on key `cost_routing:sr:{profile_id}:{connector}:{bucket_start}`, fields `success` and
-  `total`, with expiry `window_secs + bucket_secs`. Uses the existing
-  `increment_fields_in_hash` + `set_expiry` in `redis_interface`.
-- Fire-and-forget: a Redis error never changes the payment result.
 
-Each **attempt** counts (a GSM retry on another connector is a separate attempt), so the rate is
-per connector, not per payment.
+**B.1 What counts.** `Charged` / `Authorized` → success; `Failure` / `AuthorizationFailed` →
+failure. Other statuses (pending, 3DS, processing) are not counted yet: the attempt is counted
+later, when a flow moves it to one of these statuses. Each **attempt** counts, so a GSM retry on
+another connector is a separate data point and the rate is per connector, not per payment.
+
+**B.2 Two recording points: `payment_response.rs` and `retry.rs`.**
+An attempt reaches its final status in one of two places:
+
+| Where | Which attempts |
+|---|---|
+| `payment_response.rs`, `payment_response_update_tracker`, after the attempt update succeeds (next to the Decision Engine score update) | The **last** attempt of a payment, and any later flow (psync, capture) that finalizes it |
+| `retry.rs`, v1 `modify_trackers`, after the old attempt is saved (`ResponseUpdate` / `ErrorUpdate`) | Every attempt that **failed and was retried** on the next connector |
+
+A failed attempt that triggers a GSM retry is saved in `retry.rs` and never passes through
+`payment_response.rs`. Recording only in `payment_response.rs` would therefore miss exactly the
+failures the floor exists to catch, and a connector that fails often would look healthy.
+
+**B.3 Count each attempt once: a `SET NX` marker.**
+`payment_response_update_tracker` runs for several flows of the same attempt (authorize, then psync
+or capture). Without protection, a `Charged` attempt would be counted again on every sync.
+Before incrementing, the recorder runs `set_key_if_not_exists_with_expiry` on
+`cost_routing:sr:seen:{profile_id}:{attempt_id}` (`attempt_id` is derived from `payment_id`, which
+is unique per merchant, not globally, so the profile is part of the key):
+- key created → first time this attempt reached a final status → increment the counters;
+- key already present → already counted → do nothing.
+The marker has the same TTL as the counters, so it never outlives the data it protects. Only a
+final status creates the marker, so an attempt seen first as pending is still counted later.
+If the marker write fails, the attempt is not counted (an undercount is safer than a double
+count; the floor only needs a trend).
+
+**B.4 Writing the counters: `increment_key_with_expiry`.**
+One counter pair per bucket (`bucket_secs`, default 60 s):
+```
+cost_routing:sr:{profile_id}:{connector}:{bucket_start}:total
+cost_routing:sr:{profile_id}:{connector}:{bucket_start}:success   (only on success)
+```
+TTL = `window_secs + bucket_secs`, so a bucket lives exactly as long as some window can include it.
+`increment_key_with_expiry` (already in `redis_interface`, both backends) runs `SET key 0 EX ttl NX`
+and `INCR key` in one MULTI/EXEC transaction. The separate `HINCRBY` + `EXPIRE` pair planned
+earlier is two calls: if the second fails, the key never expires and stale data stays in the
+window forever. With the atomic command every counter key always has an expiry.
+`total` is incremented before `success`, so a partial failure can only undercount successes,
+never produce `success > total` from a normal write.
+
+**B.5 Reading the window: `get_multiple_keys`.**
+For each candidate the glue builds the keys of the `window_secs / bucket_secs` buckets that make up
+the window (default 15, the current bucket included), `total` and `success` for each. All keys for
+all candidates go into **one** `get_multiple_keys` call: one `MGET` round trip in standalone Redis;
+in cluster mode `redis_interface` itself falls back to single `GET`s to avoid cross-slot errors.
+Missing keys (no traffic or expired) count as 0. Per connector the buckets are summed into
+`SuccessStats { success, total }`.
+- The read is wrapped in a timeout (`stats_read_timeout_ms`, default 50 ms).
+- Timeout or Redis error → `StatsSnapshot::Unavailable` → outcome `stats_unavailable`,
+  cost-only ranking. The payment continues.
+- A connector whose sums are invalid (`success > total`, for example after manual edits) is left
+  out of the snapshot, which the ranker treats as "no data" (floor not applied to it).
+- When cost-aware routing is disabled, or ranking is skipped (explicit connector, non-card), no
+  Redis read happens at all.
+
+**B.6 Fire-and-forget.** Recording runs in a spawned task (`tokio::spawn`, like the existing Decision
+Engine score update), so it adds no latency to the payment. A Redis error is logged and never
+changes the payment result.
+
+**B.7 Known limitation: card declines count as connector failures.**
+A decline caused by the card (insufficient funds, do-not-honor, expired card) is counted against the
+connector, although the connector worked correctly. A connector that serves a riskier mix of cards
+can therefore drop below the floor without being at fault. The correct rule would count only
+connector-attributable errors (timeouts, 5xx, processing errors), using the error code and the GSM
+classification. That is out of scope for the time budget and is recorded in `DECISIONS.md`.
+Mitigations today: `min_samples` (no decision on thin data) and the fact that below-floor connectors
+are kept as last-resort retries, never removed.
 
 ### C. Trace read
 `GET /payments/{payment_id}/routing-trace` → `RoutingTraceStore::get(merchant_id, payment_id)`.
@@ -225,8 +287,13 @@ per connector, not per payment.
 
 | Failure | Behaviour | Payment affected? |
 |---|---|---|
-| Redis down / slow when reading stats | `stats_unavailable` → cost-only ranking | No |
-| Redis down when writing stats or trace | Log a warning, count a metric | No |
+| Redis down / slow when reading stats (timeout `stats_read_timeout_ms`) | `stats_unavailable` → cost-only ranking | No |
+| Redis down when writing stats or trace | Log a warning, count a metric; that attempt is not counted | No |
+| Same attempt finalized by several flows (authorize, psync, capture) | `SET NX` marker on `profile_id` + `attempt_id`: counted once | No |
+| Attempt failed and was retried on another connector | Recorded in `retry.rs`, so the failure is counted | No |
+| Counter write succeeds but expiry would fail | Not possible: `increment_key_with_expiry` sets value and TTL in one transaction | No |
+| Invalid counts read back (`success > total`) | Connector left out of the snapshot (treated as no data) | No |
+| Card decline (cardholder's fault) | Counted as a connector failure. **Known limitation**, see 6.B.7 | No |
 | No fee rule for a connector | Unpriced → placed after priced connectors | No |
 | No fee rule for **any** connector | Floor still applies: BelowFloor candidates moved to the end (`floor_only`); everything else keeps its original order. If nothing is below the floor: `skipped_no_pricing` | No |
 | All connectors below floor | Keep original order (`all_below_floor`) | No; still routed |
