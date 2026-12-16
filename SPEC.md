@@ -69,11 +69,11 @@ POST /payments (confirm=true)
 │  core/payments/routing/cost_aware.rs                                          │
 │    - builds txn input from PaymentsDslInput / BackendInput (BIN, currency,   │
 │      amount, card network)                                                    │
-│    - reads success stats  (SuccessStatsStore → Redis)                         │
+│    - reads success stats  (stats::read_snapshot → CounterBackend → Redis)     │
 │    - calls rank(), applies new order to final_connectors                      │
 │    - writes the trace      (RoutingTraceStore → Redis)                        │
 │    - logs one structured line + emits metrics                                 │
-│  payment_response.rs: records success/failure per connector (SuccessStatsStore)│
+│  payment_response.rs + retry.rs: record each attempt (stats::record_attempt)  │
 │  routes: GET /payments/{payment_id}/routing-trace                             │
 │  configs/settings.rs: [cost_aware_routing] settings + validation              │
 └─────────────────────────────────────────────────────────────────────────────┘
@@ -82,13 +82,32 @@ POST /payments (confirm=true)
 **Storage behind traits (to keep persistent storage open):**
 
 ```rust
-trait SuccessStatsStore { async fn record(..); async fn read_window(..) -> Result<Stats>; }
-trait RoutingTraceStore { async fn put(..);    async fn get(..) -> Result<Option<Trace>>; }
+// Success-rate stats: the three storage primitives the counters need, nothing more.
+trait CounterBackend {
+    async fn set_if_absent(&self, key: &str, ttl_secs: u64) -> Result<bool, StatsError>; // marker
+    async fn increment(&self, key: &str, ttl_secs: u64) -> Result<(), StatsError>;      // counter
+    async fn get_many(&self, keys: &[String]) -> Result<Vec<Option<i64>>, StatsError>; // window
+}
+// The logic is in plain functions, generic over the backend:
+async fn record_attempt<B: CounterBackend>(..) -> Result<Recorded, StatsError>; // 6.B.3, 6.B.4
+async fn read_snapshot<B: CounterBackend>(..) -> StatsSnapshot;                  // 6.B.5
+
+trait RoutingTraceStore { async fn put(..); async fn get(..) -> Result<Option<Trace>>; }
 ```
 
-For now both have a Redis implementation only. A Postgres implementation (for example a
-`routing_trace` table, or a JSON column on `payment_attempt`) can be added later without touching
-the algorithm or the API. The trace has a versioned schema (`"trace_version": 1`) for that reason.
+**Why a low-level `CounterBackend` and not one `record` / `read` trait.** All the logic that can go
+wrong (key layout, the count-once marker, `total` before `success`, folding the read back per
+connector, dropping invalid counts) lives in `record_attempt` / `read_snapshot`. Tests run those
+real functions against an in-memory backend that can also fail or stall on demand, so the dedupe,
+ordering, timeout and corrupt-data paths are tested without a live Redis. A trait at the
+`record` / `read` level would put that logic inside each implementation, and an in-memory test
+implementation would test a copy of it, not the code that runs. `RedisBackend` is a thin wrapper:
+one `redis_interface` call per method.
+
+For now there is a Redis implementation only. Postgres stays possible: for stats, by implementing
+the three primitives (an upsert-and-increment table with an expiry column) or by adding a separate
+store; for traces, a `routing_trace` table or a JSON column on `payment_attempt`. Neither touches the
+algorithm or the API. The trace has a versioned schema (`"trace_version": 1`) for that reason.
 
 ---
 
@@ -207,10 +226,23 @@ no two rules with exactly the same match fields for one connector.
 
 ### B. Success-rate feedback (on attempt completion)
 
-**B.1 What counts.** `Charged` / `Authorized` → success; `Failure` / `AuthorizationFailed` →
-failure. Other statuses (pending, 3DS, processing) are not counted yet: the attempt is counted
-later, when a flow moves it to one of these statuses. Each **attempt** counts, so a GSM retry on
-another connector is a separate data point and the rate is per connector, not per payment.
+**B.1 What counts.** Only the outcome of the connector call the routing decision chose:
+
+| `AttemptStatus` | Counts as | Why |
+|---|---|---|
+| `Charged`, `Authorized` | success | The connector processed the payment |
+| `PartialCharged`, `PartiallyAuthorized`, `PartialChargedAndChargeable` | success | The connector processed it; the partial amount is a business outcome, not a connector fault |
+| `Failure`, `AuthorizationFailed` | failure | The connector call failed or was declined (declines: see B.7) |
+| `RouterDeclined` | ignored | Hyperswitch declined before any connector was called |
+| `AuthenticationFailed` | ignored | 3DS failed: the cardholder, not the connector |
+| `CaptureFailed`, `VoidFailed` | ignored | After routing; not part of choosing a connector |
+| All others (started, pending, authenticating, 3DS, voided, expired, ...) | ignored | Not a final result of the routing decision |
+
+The mapping is an exhaustive `match` with no catch-all, so a status added to Hyperswitch later does
+not compile until someone decides how it counts. A not-counted status creates no marker (B.3), so
+an attempt seen first as pending is counted later, when a flow moves it to a counted status. Each
+**attempt** counts, so a GSM retry on another connector is a separate data point and the rate is
+per connector, not per payment.
 
 **B.2 Two recording points: `payment_response.rs` and `retry.rs`.**
 An attempt reaches its final status in one of two places:
