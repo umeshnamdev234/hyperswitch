@@ -1,0 +1,112 @@
+# Builds the router image for this branch (cost-aware routing, SPEC.md) and publishes it to GHCR
+# as a multi-arch tag used by docker-compose.cost-aware.yml:
+#   ghcr.io/<owner>/hyperswitch-router:cost-aware   (and :sha-<short>)
+# Each architecture builds on its own native runner, checks that the binary contains the
+# cost-aware decision logging, and only then pushes. The merge job joins both into one tag.
+name: cost-aware-image
+
+on:
+  push:
+    branches:
+      - feat/success-rate-store
+    paths:
+      - "crates/**"
+      - "config/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "Dockerfile"
+      - ".dockerignore"
+      - ".github/workflows/cost-aware-image.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    name: build (${{ matrix.arch }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    steps:
+      # A release build of the router does not fit in the runner's default free space.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker image prune --all --force
+          df -h /
+
+      # Full history: the `release` feature runs vergen, which reads `git describe`.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/hyperswitch-router" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v3
+
+      # `release` alone leaves out dummy_connector, retry, olap and other features the demo uses,
+      # so the default feature set (as in a local `cargo build`) is added on top.
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: ${{ env.IMAGE }}:cost-aware-${{ matrix.arch }}
+          build-args: |
+            CARGO_BUILD_PROFILE=release-fast
+            EXTRA_FEATURES=--features common_default --features redis-rs
+
+      - name: Check the binary contains cost-aware routing
+        run: |
+          docker run --rm --entrypoint /local/bin/router "$IMAGE:cost-aware-${{ matrix.arch }}" --version
+          count=$(docker run --rm --entrypoint sh "$IMAGE:cost-aware-${{ matrix.arch }}" \
+            -c 'grep -a -c "cost_aware_routing: decision" /local/bin/router || true')
+          echo "cost_aware_routing decision log strings found: $count"
+          test "$count" -ge 1
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push image
+        run: docker push "$IMAGE:cost-aware-${{ matrix.arch }}"
+
+  merge:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Set image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/hyperswitch-router" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create multi-arch tags
+        run: |
+          short_sha="${GITHUB_SHA::7}"
+          docker buildx imagetools create \
+            --tag "$IMAGE:cost-aware" \
+            --tag "$IMAGE:sha-$short_sha" \
+            "$IMAGE:cost-aware-amd64" "$IMAGE:cost-aware-arm64"
+          docker buildx imagetools inspect "$IMAGE:cost-aware"

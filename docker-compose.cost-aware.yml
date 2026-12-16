@@ -1,0 +1,7 @@
+# Runs this branch's router (cost-aware routing) instead of the upstream image.
+# The image is built by .github/workflows/cost-aware-image.yml.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.cost-aware.yml up -d
+services:
+  hyperswitch-server:
+    image: ghcr.io/umeshnamdev234/hyperswitch-router:cost-aware

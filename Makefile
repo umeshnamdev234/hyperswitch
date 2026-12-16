@@ -125,18 +125,20 @@ hack:
 # Cost-aware routing (SPEC.md).
 #
 # Usage :
-#	make demo             # start the docker compose stack, then run scripts/cost_aware_demo.sh
+#	make demo             # start the docker compose stack with this branch's router image, then run scripts/cost_aware_demo.sh
 #	make demo-down        # stop the stack
 #	make test-cost-aware  # unit tests for the cost_aware_routing crate
 
 .PHONY : demo demo-down test-cost-aware
 
+COST_AWARE_COMPOSE = docker compose -f docker-compose.yml -f docker-compose.cost-aware.yml
+
 demo:
-	docker compose up -d
+	$(COST_AWARE_COMPOSE) up -d
 	./scripts/cost_aware_demo.sh
 
 demo-down:
-	docker compose down
+	$(COST_AWARE_COMPOSE) down
 
 test-cost-aware:
 	cargo test -p cost_aware_routing
