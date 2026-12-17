@@ -103,40 +103,69 @@ pay() {
   }" | jq -r '"\(.payment_id) \(.status) \(.connector)"'
 }
 
-# Prints the cost-aware decision the router logged for a payment (the log is one JSON object per line).
-decision() {
-  local payment_id="$1"
-  $HS_LOG_CMD 2>/dev/null </dev/null \
-    | grep 'cost_aware_routing: decision' \
-    | grep -F "$payment_id" \
-    | tail -1 \
-    | jq -r '"    decision: \(.extra.outcome)  order: \(.extra.final_order)"' \
-    || true
+fail() {
+  echo "DEMO FAILED: $*" >&2
+  exit 1
 }
 
+# Prints the cost-aware decision the router logged for a payment (the log is one JSON object per line).
+# Fails the demo if there is none: then the router is not running this branch's code, or
+# [cost_aware_routing] is disabled. Retries briefly in case the log is read before it is flushed.
+decision() {
+  local payment_id="$1" line=""
+  for _ in 1 2 3 4 5; do
+    line=$($HS_LOG_CMD 2>/dev/null </dev/null \
+      | grep 'cost_aware_routing: decision' \
+      | grep -F "$payment_id" \
+      | tail -1) || true
+    [[ -n "$line" ]] && break
+    sleep 1
+  done
+  [[ -n "$line" ]] || fail "no 'cost_aware_routing: decision' log line for ${payment_id}"
+  jq -r '"    decision: \(.extra.outcome)  order: \(.extra.final_order)"' <<<"$line"
+}
+
+# Prints one payment and its decision. With `expected`, fails unless the payment went to that connector.
 report() {
-  local label="$1" line="$2"
+  local label="$1" line="$2" expected="${3:-}"
   read -r payment_id status connector <<<"$line"
   printf '%-44s %-24s %-10s -> %s\n' "$label" "$payment_id" "$status" "$connector"
   decision "$payment_id"
+  if [[ -n "$expected" && "$connector" != "$expected" ]]; then
+    fail "${label}: expected ${expected}, got ${connector}"
+  fi
 }
 
 step "1. Good card: cheapest connector first (adyen_test 260 < stripe_test 320; checkout_test unpriced)"
-report "good card (BIN 424242)" "$(pay "$GOOD_CARD")"
+report "good card (BIN 424242)" "$(pay "$GOOD_CARD")" adyen_test
 
 step "2. Four declined payments: adyen_test now has 1 success in 5 attempts (20%, min_samples = 5)"
 for i in 1 2 3 4; do
-  report "decline card #$i" "$(pay "$DECLINE_CARD")"
+  report "decline card #$i" "$(pay "$DECLINE_CARD")" adyen_test
 done
 
 step "3. Good card again: adyen_test (20%) is below the 80% floor and moved last, not removed"
-report "good card (BIN 424242)" "$(pay "$GOOD_CARD")"
+report "good card (BIN 424242)" "$(pay "$GOOD_CARD")" stripe_test
 
 step "4. BIN 411111: checkout_test's BIN rule (1.50% = 150) makes it cheapest"
-report "good card (BIN 411111)" "$(pay "$BIN_RULE_CARD")"
+report "good card (BIN 411111)" "$(pay "$BIN_RULE_CARD")" checkout_test
 
 step "Success-rate counters in Redis (profile ${PROFILE_ID})"
 # `</dev/null`: the inner redis-cli calls must not read the loop's input (it holds the key list).
-$HS_REDIS_CMD --scan --pattern "*cost_routing:sr:${PROFILE_ID}:*" </dev/null | sort | while read -r key; do
-  printf '  %-80s %s\n' "$key" "$($HS_REDIS_CMD GET "$key" </dev/null)"
-done
+counters=$($HS_REDIS_CMD --scan --pattern "*cost_routing:sr:${PROFILE_ID}:*" </dev/null | sort \
+  | while read -r key; do printf '%s %s\n' "$key" "$($HS_REDIS_CMD GET "$key" </dev/null)"; done)
+[[ -n "$counters" ]] || fail "no success-rate counters in Redis for profile ${PROFILE_ID}"
+awk '{ printf "  %-80s %s\n", $1, $2 }' <<<"$counters"
+
+# Sums one connector's counter over all buckets (the run may cross a minute boundary).
+counter_sum() {
+  awk -v suffix=":$1:" -v kind=":$2" \
+    'index($1, suffix) && substr($1, length($1) - length(kind) + 1) == kind { sum += $2 } END { print sum + 0 }' \
+    <<<"$counters"
+}
+adyen_total=$(counter_sum adyen_test total)
+adyen_success=$(counter_sum adyen_test success)
+[[ "$adyen_total" == 5 && "$adyen_success" == 1 ]] \
+  || fail "adyen_test counters: expected 1 success / 5 total, got ${adyen_success} / ${adyen_total}"
+
+step "Demo passed: cheapest first, success-rate floor, BIN fee rule"
