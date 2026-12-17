@@ -1,8 +1,10 @@
 # SPEC: Cost-aware routing with a success-rate floor
 
-Status: **approved for implementation** (review decisions in section 12). No implementation has started.
+Status: **implemented** (review decisions in section 12), except the trace endpoint and metrics in
+section 8, which are not implemented. Routing decisions are visible in the structured log line
+`cost_aware_routing: decision`.
 Base: Hyperswitch `v1.131.0` (`6eaaaa2f4`) + setup fix `7b6d3a078`.
-Branch: `feat/cost-aware-routing`.
+Branch: `feat/success-rate-store` (ranking first merged from `feat/cost-aware-routing`, PR #1).
 
 ---
 
@@ -71,10 +73,10 @@ POST /payments (confirm=true)
 │      amount, card network)                                                    │
 │    - reads success stats  (stats::read_snapshot → CounterBackend → Redis)     │
 │    - calls rank(), applies new order to final_connectors                      │
-│    - writes the trace      (RoutingTraceStore → Redis)                        │
-│    - logs one structured line + emits metrics                                 │
+│    - (not implemented) writes the trace (RoutingTraceStore → Redis)           │
+│    - logs one structured line (metrics: not implemented)                      │
 │  payment_response.rs + retry.rs: record each attempt (stats::record_attempt)  │
-│  routes: GET /payments/{payment_id}/routing-trace                             │
+│  routes: GET /payments/{payment_id}/routing-trace (not implemented)           │
 │  configs/settings.rs: [cost_aware_routing] settings + validation              │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -92,6 +94,7 @@ trait CounterBackend {
 async fn record_attempt<B: CounterBackend>(..) -> Result<Recorded, StatsError>; // 6.B.3, 6.B.4
 async fn read_snapshot<B: CounterBackend>(..) -> StatsSnapshot;                  // 6.B.5
 
+// Not implemented (no trace endpoint yet):
 trait RoutingTraceStore { async fn put(..); async fn get(..) -> Result<Option<Trace>>; }
 ```
 
@@ -194,7 +197,7 @@ no two rules with exactly the same match fields for one connector.
 > `min_samples` attempts) or at least `min_success_rate`. Connectors below the floor are tried
 > only after all others, including when no fee rule matched any connector.
 
-### Outcomes (recorded in the trace and in metrics)
+### Outcomes (recorded in the trace, available only in the decision log line; no metrics)
 
 | Outcome | When | Effect on order |
 |---|---|---|
@@ -221,8 +224,9 @@ no two rules with exactly the same match fields for one connector.
    `get_multiple_keys` call, time-boxed (see B.5). A timeout or error is treated as Unavailable.
 4. `rank(...)` → `Decision`.
 5. `final_connectors` is replaced with `Decision.ordered`.
-6. Trace written to Redis (fire-and-forget: a failure is logged and never fails the payment).
-7. One structured log line `cost_aware_routing.decision` + metrics.
+6. (Not implemented) Trace written to Redis. The trace is only included in the log line of step 7.
+7. One structured log line `cost_aware_routing: decision` with the outcome, final order and trace
+   JSON. Metrics: not implemented.
 
 ### B. Success-rate feedback (on attempt completion)
 
@@ -336,8 +340,9 @@ classification. That is out of scope for the time budget and is recorded in `DEC
 Mitigations today: `min_samples` (no decision on thin data) and the fact that below-floor connectors
 are kept as last-resort retries, never removed.
 
-### C. Trace read
+### C. Trace read (not implemented)
 `GET /payments/{payment_id}/routing-trace` → `RoutingTraceStore::get(merchant_id, payment_id)`.
+Not built: the trace is only available in the `cost_aware_routing: decision` log line.
 
 ---
 
@@ -346,7 +351,7 @@ are kept as last-resort retries, never removed.
 | Failure | Behaviour | Payment affected? |
 |---|---|---|
 | Redis down / slow when reading stats (timeout `stats_read_timeout_ms`) | `stats_unavailable` → cost-only ranking | No |
-| Redis down when writing stats or trace | Log a warning, count a metric; that attempt is not counted | No |
+| Redis down when writing stats | Log a warning (`cost_aware_routing: could not record attempt`, or `no Redis connection to record attempt`); that attempt is not counted. No trace is written and no metric is counted (neither is implemented) | No |
 | Same attempt finalized by several flows (authorize, psync, capture) | Recorded only on a not-counted → counted status change; `SET NX` marker on `profile_id` + `attempt_id` for concurrent flows: counted once | No |
 | Manual capture long after authorization (marker expired) | `Authorized → Charged` is not a not-counted → counted change: not recorded again | No |
 | Marker created, then the `total` increment fails | Attempt lost permanently (marker blocks later flows). Accepted undercount, see 6.B.3 | No |
@@ -377,7 +382,7 @@ The number of retries stays bounded by Hyperswitch's existing GSM retry limits.
 
 **Existing APIs: no request/response schema changes.**
 
-**New endpoint:** `GET /payments/{payment_id}/routing-trace`
+**New endpoint (not implemented):** `GET /payments/{payment_id}/routing-trace`
 - Auth: the same API-key auth as `GET /payments/{payment_id}`.
 - Scoped by merchant: the key includes `merchant_id`, so one merchant cannot read another
   merchant's trace.
@@ -414,7 +419,7 @@ alias (decision 1, section 12).
 
 **Config:** new `[cost_aware_routing]` section (section 4).
 
-**Metrics** (through the existing `router_env` metrics in `core/metrics.rs`):
+**Metrics (not implemented)** (through the existing `router_env` metrics in `core/metrics.rs`):
 - `COST_AWARE_ROUTING_DECISIONS` counter, attributes `outcome`, `chosen_connector`
 - `COST_AWARE_ROUTING_LATENCY` histogram (ms)
 - `COST_AWARE_ROUTING_STORE_ERRORS` counter, attribute `operation`
@@ -426,10 +431,10 @@ alias (decision 1, section 12).
 | Layer | What | Command | Needs |
 |---|---|---|---|
 | Unit (pure crate) | Algorithm, fee matching, config validation | `cargo test -p cost_aware_routing` | Nothing; seconds |
-| Glue (router) | Input mapping, trace serialization | `cargo test -p router --lib cost_aware` | Router compile |
+| Glue (router) | Input mapping, trace serialization | `cargo test -p router --features email --lib cost_aware` | Router compile |
 | End-to-end demo | Real payments through dummy connectors | `make demo` | Docker |
 
-**`make test`** runs the pure-crate tests (fast, one command).
+**`make test-cost-aware`** runs the pure-crate tests (fast, one command).
 
 Required cases (the scorecard asks for happy path + edge case + failure mode):
 
@@ -452,12 +457,15 @@ Required cases (the scorecard asks for happy path + edge case + failure mode):
 ### Demo scenario (`make demo`)
 Uses the built-in **dummy connectors** (no PSP credentials):
 1. Create a merchant, API key and profile; attach `stripe_test`, `adyen_test` and `checkout_test`.
-2. Pay with `4111111111111111` (succeeds everywhere) → routed to the **cheapest**; show the trace.
-3. Warm up failures with test card `4000000000009995`, which **succeeds only on `stripe_test`**
-   and fails on every other dummy connector. This pushes the cheaper connectors below the floor.
-4. Pay again → routed to the cheapest connector **still above the floor**; the trace shows
-   `below_floor` with the success rates.
-5. Stop Redis → pay → still routed (cost-only, outcome `stats_unavailable`).
+2. Pay with `4242424242424242` (approved) → routed to the **cheapest**, `adyen_test`.
+3. Pay 4 times with test card `4000000000000002` (declined) → each goes to `adyen_test`, whose
+   success rate drops to 1/5 = 20% (the demo config sets `min_samples = 5`).
+4. Pay again with `4242424242424242` → `adyen_test` is below the floor and moves last, so the
+   payment goes to `stripe_test`.
+5. Pay with `4111111111111111` → `checkout_test`'s BIN 411111 rule makes it the cheapest.
+
+The script (`scripts/cost_aware_demo.sh`) prints each decision from the router log and the Redis
+counters, and exits with failure if a decision line, an expected connector or the counters are missing.
 
 ---
 
@@ -498,7 +506,7 @@ Uses the built-in **dummy connectors** (no PSP credentials):
 
 | Tier | Item |
 |---|---|
-| **Must** | Pure crate + tests; glue in `decide_connector`; stats recording; config + validation; structured log; `make test`; `make demo`; README; DECISIONS.md |
+| **Must** | Pure crate + tests; glue in `decide_connector`; stats recording; config + validation; structured log; `make test-cost-aware`; `make demo`; README; DECISIONS.md |
 | **Should** | Trace endpoint `GET /payments/{id}/routing-trace` (+5 bonus) |
 | **Could** | Metrics viewable in Prometheus (+5); k6 load test, 100 RPS for 60 s (+5) |
 | **Won't** | Per-merchant fee API, Postgres trace store, dashboard, v2 paths |

@@ -38,6 +38,105 @@
 
 <hr/>
 
+## This fork: cost-aware routing with a success-rate floor
+
+For each card payment, the router puts the **cheapest eligible connector first**, based on configured
+fees for the payment's amount, currency, card network and BIN. A connector whose recent success rate
+(Redis, 15-minute window) is below a floor is **moved last, never dropped**. Design: [`SPEC.md`](SPEC.md).
+Trade-offs and limitations: [`DECISIONS.md`](DECISIONS.md).
+
+### Run the demo (fresh checkout)
+
+Needs Docker (with Compose), `make`, `curl` and `jq`. No Rust toolchain: the router image is prebuilt
+from this branch by [`.github/workflows/cost-aware-image.yml`](.github/workflows/cost-aware-image.yml)
+and published as `ghcr.io/umeshnamdev234/hyperswitch-router:cost-aware` (amd64 and arm64).
+
+```bash
+git clone -b feat/success-rate-store https://github.com/umeshnamdev234/hyperswitch.git
+cd hyperswitch
+make demo        # docker compose up (with docker-compose.cost-aware.yml), then scripts/cost_aware_demo.sh
+make demo-down   # stop everything
+```
+
+`make demo` took 404 s on an M-series Mac with only the router image pulled fresh; the other images
+were cached. On a cold machine, image pulls and the `migration_runner` setup add time.
+
+The demo creates a new merchant with three dummy connectors (`stripe_test`, `adyen_test`,
+`checkout_test`) and fails (exit 1) if a decision log line, an expected connector or the Redis counters
+are missing. Expected output:
+
+| Step | Payment | Routed to | Why |
+|---|---|---|---|
+| 1 | good card, 100.00 USD | `adyen_test` | cheapest: 260 vs `stripe_test` 320; `checkout_test` has no fee rule for this card |
+| 2 | 4 declined cards | `adyen_test` | its success rate is now 1/5 = 20% (`min_samples = 5` in the demo config) |
+| 3 | good card | `stripe_test` | `adyen_test` is below the 80% floor, so it moves last |
+| 4 | card with BIN 411111 | `checkout_test` | its BIN rule (1.50% = 150) makes it cheapest |
+
+### See the decision in the logs
+
+Every routed payment logs one line with the outcome, the final order and the full trace as JSON:
+
+```bash
+docker compose logs --no-log-prefix hyperswitch-server | grep 'cost_aware_routing: decision' | tail -1 \
+  | jq '.extra | {outcome, chosen_connector, final_order, trace: (.trace | fromjson)}'
+```
+
+Success-rate counters: `docker compose exec redis-standalone redis-cli --scan --pattern 'cost_routing:sr:*'`.
+
+### A single test payment with curl
+
+With the stack running (`make demo`), this creates a merchant, an API key and two dummy connectors,
+then pays 100.00 USD. Change `merchant_readme` to run it again.
+
+```bash
+H=http://localhost:8080
+PROFILE_ID=$(curl -s -X POST $H/accounts \
+  -H 'Content-Type: application/json' -H 'Authorization: admin-api-key=test_admin' \
+  -d '{"merchant_id": "merchant_readme", "merchant_name": "README"}' | jq -r .default_profile)
+API_KEY=$(curl -s -X POST $H/api_keys/merchant_readme \
+  -H 'Content-Type: application/json' -H 'Authorization: admin-api-key=test_admin' \
+  -d '{"name": "readme", "expiration": "never"}' | jq -r .api_key)
+for c in stripe_test adyen_test; do
+  curl -s -X POST $H/account/merchant_readme/connectors \
+    -H 'Content-Type: application/json' -H "api-key: $API_KEY" \
+    -d '{"connector_type": "payment_processor", "connector_name": "'$c'", "profile_id": "'$PROFILE_ID'",
+         "connector_account_details": {"auth_type": "HeaderKey", "api_key": "dummy"},
+         "payment_methods_enabled": [{"payment_method": "card", "payment_method_types": [
+           {"payment_method_type": "credit", "card_networks": ["Visa"], "minimum_amount": 1, "maximum_amount": 99999999,
+            "recurring_enabled": false, "installment_payment_enabled": false}]}]}' | jq -r .connector_name
+done
+curl -s -X POST $H/payments \
+  -H 'Content-Type: application/json' -H "api-key: $API_KEY" \
+  -d '{"amount": 10000, "currency": "USD", "confirm": true, "profile_id": "'$PROFILE_ID'",
+       "payment_method": "card", "payment_method_type": "credit",
+       "payment_method_data": {"card": {"card_number": "4242424242424242", "card_exp_month": "03",
+         "card_exp_year": "2030", "card_holder_name": "Demo", "card_cvc": "737"}}}' \
+  | jq '{payment_id, status, connector}'
+```
+
+Expected: `"status": "succeeded"`, `"connector": "adyen_test"`, and a decision line with outcome
+`reranked` and order `adyen_test > stripe_test`.
+
+### Tests
+
+```bash
+make test-cost-aware   # ranking crate: 66 tests, needs only a Rust toolchain, runs in seconds
+cargo test -p router --features email --lib cost_aware   # router glue + Redis stats store: 46 tests
+```
+
+The ranking crate covers the happy path (cheapest first), edge cases (equal cost, rule specificity,
+too few samples, unpriced connectors, overflow) and failure modes (all below the floor, stats
+unavailable, invalid config). The router tests use an in-memory counter backend to cover Redis
+failures and count-once recording. They need the full router build (libpq, protoc); `--features email`
+works around an upstream test-compile issue (see `DECISIONS.md`).
+
+### Configuration
+
+`[cost_aware_routing]` in [`config/docker_compose.toml`](config/docker_compose.toml): `enabled`,
+`min_success_rate`, `min_samples`, `window_secs`, `bucket_secs`, `stats_read_timeout_ms` and the
+`fees` rules. It is off by default and validated at startup. When it is off, routing is unchanged.
+<hr/>
+
 <details>
 <summary><strong>📁 Table of Contents</strong></summary>
 
