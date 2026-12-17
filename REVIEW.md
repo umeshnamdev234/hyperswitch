@@ -138,11 +138,13 @@ Already documented in `DECISIONS.md`:
 
 ---
 
-## 7. Pre-submission items (status at review time)
+## 7. Pre-submission items
 
-| Item | Status at `8e288b805` | Fix |
+Both items found at review time (`8e288b805`) are resolved:
+
+| Item | At review time | Resolution |
 |---|---|---|
-| Latest commits on GitHub | **Not pushed**: the remote branch was at `1fb53bf`, without the demo guard, README section, `DECISIONS.md`, `SPEC.md` fixes and `.claude/` | `git push origin feat/success-rate-store` (does not rebuild the image; the published image already matches the code) |
-| `.claude/transcripts/` | **Missing**, although `.claude/CLAUDE.md` refers to it | Export, clean with `.claude/scripts/clean_transcript.sh`, commit |
+| Latest commits on GitHub | Not pushed: the remote branch was at `1fb53bf` | Pushed (`3e4e43cff`). The published image did not need a rebuild: nothing under `crates`, `config`, `Cargo.*` or `Dockerfile` changed after `1fb53bf` |
+| `.claude/transcripts/` | Missing, although `.claude/CLAUDE.md` refers to it | Added: `session.jsonl` and `explore-subagent.jsonl`, cleaned with `.claude/scripts/clean_transcript.sh`; its scan and an independent search both find no personal values |
 
-**Recommendation:** NOT READY TO SUBMIT until both items above are done; then READY TO SUBMIT.
+**Recommendation:** READY TO SUBMIT.

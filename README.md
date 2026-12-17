@@ -83,6 +83,14 @@ docker compose logs --no-log-prefix hyperswitch-server | grep 'cost_aware_routin
 
 Success-rate counters: `docker compose exec redis-standalone redis-cli --scan --pattern 'cost_routing:sr:*'`.
 
+### Test payments from the dashboard
+
+`make demo` also creates a dashboard login whose merchant has the same three connectors. Open
+http://localhost:9000, sign in with `demo@hyperswitch.com` / `Hyperswitch@123` (upstream's local
+default) and skip two-factor setup. Payments made there are ranked the same way: a `4242...` card goes
+to `adyen_test`, a `4111...` card to `checkout_test`. The Payments list shows the connector; the reason
+is in the decision log line above.
+
 ### A single test payment with curl
 
 With the stack running (`make demo`), this creates a merchant, an API key and two dummy connectors,

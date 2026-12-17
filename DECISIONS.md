@@ -35,6 +35,15 @@ Cost-aware routing with a success-rate floor, on Hyperswitch v1.131.0. Full desi
    SPEC 8. The decision is visible in the structured log line `cost_aware_routing: decision`, which
    carries the full trace JSON.
 5. Fee numbers in the demo config are illustrative, not real PSP pricing.
+6. **When enabled, cost order wins** over the profile's priority / volume-split rules and a preferred
+   connector for the first attempt. There is one global switch, no per-profile one.
+
+## What I'd do with another 4 hours
+1. One Lua script for the three Redis writes (fixes limitation 1), and a per-profile `enabled` flag.
+2. The trace endpoint: store each decision trace in Redis with a TTL, serve it at
+   `GET /payments/{id}/routing-trace`; plus a Prometheus counter per connector and outcome.
+3. Count only connector-side failures (timeouts, 5xx, connector errors), not issuer declines.
+4. A k6 load test (100 RPS for 60 s) to measure the p99 cost of the Redis read on the payment path.
 
 ## Upstream issues found on the way
 - `docker compose` migrations failed on a fresh setup (missing `rustfmt`/`postgresql-client`, missing
@@ -45,6 +54,8 @@ Cost-aware routing with a success-rate floor, on Hyperswitch v1.131.0. Full desi
 - The `release` feature set lacks `dummy_connector`, `retry` and `olap`, so the image adds
   `common_default`. GitHub's 16 GB runners ran out of memory compiling `router` (fixed with swap), and
   parallel pushes to a new GHCR package hit `unknown blob` once (a rerun fixed it).
+- The image has the `email` feature, which removes `/user/signup`, so upstream's `create-default-user`
+  could not create the dashboard login (and still exits 0). The demo script creates it instead.
 
 ## Where Claude's output was corrected
 - It first gave the wrong root cause for the `docker compose` migration failure; corrected on review.
